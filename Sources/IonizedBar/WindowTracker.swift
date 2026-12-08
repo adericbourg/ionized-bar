@@ -132,7 +132,13 @@ final class WindowTracker: @unchecked Sendable {
     }
 
     func raise(_ window: TrackedWindow) {
-        onThread { [self] in performRaise(window) }
+        // The bar's panel never activates the bar, which has to be active to yield activation to the window's app.
+        let isYielding = NSRunningApplication(processIdentifier: window.pid).map { app in
+            NSApp.activate()
+            NSApp.yieldActivation(to: app)
+            return true
+        } ?? false
+        onThread { [self] in performRaise(window, isYielding: isYielding) }
     }
 
     func minimize(_ window: TrackedWindow) {
@@ -294,14 +300,26 @@ final class WindowTracker: @unchecked Sendable {
         markDirty(window.pid)
     }
 
-    private func performRaise(_ window: TrackedWindow) {
+    /// Without a yield, AX frontmost: NSRunningApplication.activate is unreliable from a background app since macOS 14's
+    /// cooperative activation. AX frontmost brings all the app's windows forward, as Cmd-Tab does.
+    private func performRaise(_ window: TrackedWindow, isYielding: Bool = false) {
         if let app = NSRunningApplication(processIdentifier: window.pid), app.isHidden, !app.unhide() {
             log("unhide failed for \(window.appName) pid=\(window.pid)")
         }
-        // Not NSRunningApplication.activate: unreliable from a background app since macOS 14's cooperative activation.
-        set(kAXFrontmostAttribute, to: true, on: AXUIElementCreateApplication(window.pid), of: window)
+        if !isYielding { makeFrontmost(window) }
         set(kAXMainAttribute, to: true, on: window.element, of: window)
         perform(kAXRaiseAction, on: window.element, of: window)
+        guard isYielding else { return }
+        // Without .activateAllWindows only the main window, the one just raised, comes forward: the app's windows on other displays stay behind.
+        DispatchQueue.main.async { [self] in
+            guard let app = NSRunningApplication(processIdentifier: window.pid), !app.activate(from: .current, options: []) else { return }
+            log("activation declined for \(window.appName) pid=\(window.pid)")
+            onThread { [self] in makeFrontmost(window) }
+        }
+    }
+
+    private func makeFrontmost(_ window: TrackedWindow) {
+        set(kAXFrontmostAttribute, to: true, on: AXUIElementCreateApplication(window.pid), of: window)
     }
 
     private func set(_ attribute: String, to value: Bool, on element: AXUIElement, of window: TrackedWindow) {
