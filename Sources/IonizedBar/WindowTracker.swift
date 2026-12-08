@@ -133,12 +133,13 @@ final class WindowTracker: @unchecked Sendable {
 
     func raise(_ window: TrackedWindow) {
         // The bar's panel never activates the bar, which has to be active to yield activation to the window's app.
-        let isYielding = NSRunningApplication(processIdentifier: window.pid).map { app in
-            NSApp.activate()
-            NSApp.yieldActivation(to: app)
-            return true
-        } ?? false
-        onThread { [self] in performRaise(window, isYielding: isYielding) }
+        if let app = NSRunningApplication(processIdentifier: window.pid) {
+            MainActor.assumeIsolated {
+                NSApp.activate()
+                NSApp.yieldActivation(to: app)
+            }
+        }
+        onThread { [self] in performRaise(window, isYielding: true) }
     }
 
     func minimize(_ window: TrackedWindow) {
@@ -312,9 +313,15 @@ final class WindowTracker: @unchecked Sendable {
         guard isYielding else { return }
         // Without .activateAllWindows only the main window, the one just raised, comes forward: the app's windows on other displays stay behind.
         DispatchQueue.main.async { [self] in
-            guard let app = NSRunningApplication(processIdentifier: window.pid), !app.activate(from: .current, options: []) else { return }
-            log("activation declined for \(window.appName) pid=\(window.pid)")
-            onThread { [self] in makeFrontmost(window) }
+            guard let app = NSRunningApplication(processIdentifier: window.pid) else { return }
+            app.activate(from: .current, options: [])
+            // An accepted request can still not activate the app, and activation lands a moment later.
+            // A declined one leaves the bar active; any other active app means the user has moved on.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [self] in
+                guard NSApp.isActive, !app.isActive, !app.isTerminated else { return }
+                log("activation declined for \(window.appName) pid=\(window.pid)")
+                onThread { [self] in makeFrontmost(window) }
+            }
         }
     }
 
